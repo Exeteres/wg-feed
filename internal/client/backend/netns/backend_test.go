@@ -22,6 +22,7 @@ type fakeRunner struct {
 	netnsList  string
 	linkByName map[string]bool
 	linkByNS   map[string]map[string]bool
+	ifindex    string
 	errFn      func(call string) error
 }
 
@@ -44,7 +45,11 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (execx.
 			ns := strings.TrimSpace(parts[0])
 			dev := strings.TrimSpace(parts[1])
 			if r.linkByNS != nil && r.linkByNS[ns] != nil && r.linkByNS[ns][dev] {
-				return execx.Result{Stdout: "1: " + dev + ": <BROADCAST>"}, nil
+				index := r.ifindex
+				if index == "" {
+					index = "1"
+				}
+				return execx.Result{Stdout: index + ": " + dev + ": <BROADCAST>"}, nil
 			}
 		}
 		return execx.Result{}, errors.New("not found")
@@ -63,6 +68,43 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (execx.
 		return execx.Result{Stdout: "[Interface]\nPrivateKey = x\n\n[Peer]\nPublicKey = y\nAllowedIPs = 10.0.0.0/24\n"}, nil
 	}
 	return execx.Result{}, nil
+}
+
+func TestApply_ReplayedConfigDoesNotRewritePeerState(t *testing.T) {
+	r := &fakeRunner{
+		netnsList: "paris\n",
+		linkByNS:  map[string]map[string]bool{"paris": {"paris": true}},
+	}
+	b := New(r, testLogger())
+	conf := "[Interface]\nPrivateKey = x\nAddress = 10.20.0.2/32\n\n[Peer]\nPublicKey = y\nAllowedIPs = 0.0.0.0/0\n"
+	var st state.TunnelState
+	apply := func(wantWrites int, wantErr bool) {
+		t.Helper()
+		r.calls = nil
+		var err error
+		st, err = b.Apply(context.Background(), testTunnel("paris", conf), st)
+		if (err != nil) != wantErr {
+			t.Fatalf("unexpected Apply error: %v", err)
+		}
+		if n := strings.Count(strings.Join(r.calls, "\n"), "ip netns exec paris wg syncconf paris "); n != wantWrites {
+			t.Fatalf("wanted %d syncconf calls, got %d: %v", wantWrites, n, r.calls)
+		}
+	}
+	apply(1, false)
+	apply(0, false)
+	r.ifindex = "2"
+	apply(1, false)
+	conf += "PersistentKeepalive = 25\n"
+	r.errFn = func(call string) error {
+		if strings.Contains(call, "wg syncconf") {
+			return errors.New("temporary device failure")
+		}
+		return nil
+	}
+	apply(1, true)
+	r.errFn = nil
+	apply(1, false)
+	apply(0, false)
 }
 
 func testTunnel(name, cfg string) shared.ResolvedTunnel {
@@ -108,7 +150,7 @@ func TestApply_Enabled_MovesExistingInterfaceFromInitNamespace(t *testing.T) {
 	for _, expected := range []string{
 		"ip netns add paris",
 		"ip link set dev paris netns paris",
-		"ip netns exec paris wg setconf paris",
+		"ip netns exec paris wg syncconf paris",
 		"ip -n paris address replace 10.20.0.2/32 dev paris",
 		"ip -n paris link set dev paris up",
 		"ip -4 -n paris route replace 0.0.0.0/0 dev paris",
@@ -173,7 +215,7 @@ func TestApply_Enabled_CreatesInInitAndMovesWhenMissingInTarget(t *testing.T) {
 		"ip netns add paris",
 		"ip link add dev paris type wireguard",
 		"ip link set dev paris netns paris",
-		"ip netns exec paris wg setconf paris",
+		"ip netns exec paris wg syncconf paris",
 	} {
 		if !strings.Contains(joined, expected) {
 			t.Fatalf("expected call containing %q; got:\n%s", expected, joined)
