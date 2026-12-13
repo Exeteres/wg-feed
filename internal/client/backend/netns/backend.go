@@ -2,13 +2,16 @@ package netns
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/exeteres/wg-feed/internal/client/backend/shared"
 	"github.com/exeteres/wg-feed/internal/client/execx"
@@ -25,6 +28,13 @@ type Backend struct {
 	mkdirAll  func(string, os.FileMode) error
 	writeFile func(string, []byte, os.FileMode) error
 	remove    func(string) error
+	configMu  sync.Mutex
+	applied   map[[2]string]appliedConfig
+}
+
+type appliedConfig struct {
+	ifindex int
+	hash    [sha256.Size]byte
 }
 
 type tunnelData struct {
@@ -40,6 +50,7 @@ func New(runner execx.Runner, logger *slog.Logger) *Backend {
 		mkdirAll:  os.MkdirAll,
 		writeFile: os.WriteFile,
 		remove:    os.Remove,
+		applied:   make(map[[2]string]appliedConfig),
 	}
 }
 
@@ -87,7 +98,7 @@ func (b *Backend) Apply(ctx context.Context, tunnel shared.ResolvedTunnel, state
 		b.logger.Debug("netns move or reuse existing interface failed", "tunnel_id", tunnel.ID, "device", td.DeviceName, "namespace", td.Namespace, "err", err)
 		return state, err
 	}
-	if err := b.applyDeviceConfig(ctx, td, tunnel.WGQuickConfig, commands); err != nil {
+	if err := b.reconcileDeviceConfig(ctx, td, tunnel.WGQuickConfig, commands); err != nil {
 		b.logger.Debug("netns apply device config failed", "tunnel_id", tunnel.ID, "device", td.DeviceName, "namespace", td.Namespace, "err", err)
 		return state, err
 	}
@@ -224,6 +235,32 @@ func (b *Backend) ensureInterfaceInTargetNamespace(ctx context.Context, td tunne
 	return nil
 }
 
+func (b *Backend) reconcileDeviceConfig(ctx context.Context, td tunnelData, wgQuickConfig string, commands linuxcmd.CommandSet) error {
+	b.configMu.Lock()
+	defer b.configMu.Unlock()
+
+	key := [2]string{td.Namespace, td.DeviceName}
+	link, err := b.runner.Run(ctx, "ip", "-n", td.Namespace, "-o", "link", "show", "dev", td.DeviceName)
+	ifindex := 0
+	if err == nil {
+		index, _, _ := strings.Cut(strings.TrimSpace(link.Stdout), ":")
+		ifindex, _ = strconv.Atoi(index)
+	}
+	desired := appliedConfig{ifindex: ifindex, hash: sha256.Sum256([]byte(wgQuickConfig))}
+	// Replayed feed snapshots must not reset live peers, but recreated devices need configuration.
+	if ifindex > 0 && b.applied[key] == desired {
+		return nil
+	}
+	delete(b.applied, key)
+	if err := b.applyDeviceConfig(ctx, td, wgQuickConfig, commands); err != nil {
+		return err
+	}
+	if ifindex > 0 {
+		b.applied[key] = desired
+	}
+	return nil
+}
+
 func (b *Backend) applyDeviceConfig(ctx context.Context, td tunnelData, wgQuickConfig string, commands linuxcmd.CommandSet) error {
 	tmpDir, err := os.MkdirTemp("", "wg-feed-netns-*")
 	if err != nil {
@@ -255,8 +292,8 @@ func (b *Backend) applyDeviceConfig(ctx context.Context, td tunnelData, wgQuickC
 		return err
 	}
 
-	b.logger.Debug("netns apply wg setconf", "device", td.DeviceName, "namespace", td.Namespace, "config_path", stripPath)
-	if _, err := b.runner.Run(ctx, "ip", "netns", "exec", td.Namespace, commands.WG, "setconf", td.DeviceName, stripPath); err != nil {
+	b.logger.Debug("netns apply wg syncconf", "device", td.DeviceName, "namespace", td.Namespace, "config_path", stripPath)
+	if _, err := b.runner.Run(ctx, "ip", "netns", "exec", td.Namespace, commands.WG, "syncconf", td.DeviceName, stripPath); err != nil {
 		return err
 	}
 	return nil
@@ -316,6 +353,9 @@ func (b *Backend) configureNamespaceNetwork(ctx context.Context, td tunnelData, 
 }
 
 func (b *Backend) teardown(ctx context.Context, td tunnelData) error {
+	b.configMu.Lock()
+	delete(b.applied, [2]string{td.Namespace, td.DeviceName})
+	b.configMu.Unlock()
 	if td.DeviceName == "" && td.Namespace == "" {
 		return nil
 	}
